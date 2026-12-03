@@ -6,11 +6,35 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 
 internal class TtsPlaybackService : Service() {
     private lateinit var mediaNotification: TtsMediaNotification
     private var removeSnapshotListener: (() -> Unit)? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    // Keep the CPU awake while speaking or waiting for the next chapter, so the
+    // JS side can load it with the screen off. Released when paused or idle.
+    private fun updateWakeLock(state: TtsPlaybackState) {
+        val needed = state == TtsPlaybackState.PLAYING ||
+            state == TtsPlaybackState.LOADING
+        if (needed) {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "LNReader:TtsPlayback",
+                )
+            }
+            if (wakeLock?.isHeld == false) {
+                // Safety timeout in case the service is killed without cleanup.
+                wakeLock?.acquire(6 * 60 * 60 * 1000L)
+            }
+        } else if (wakeLock?.isHeld == true) {
+            wakeLock?.release()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -25,9 +49,11 @@ internal class TtsPlaybackService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, mediaNotification.build(snapshot))
         }
-        removeSnapshotListener = TtsPlaybackStore.addSnapshotListener(
-            mediaNotification::notify,
-        )
+        updateWakeLock(snapshot.state)
+        removeSnapshotListener = TtsPlaybackStore.addSnapshotListener { next ->
+            updateWakeLock(next.state)
+            mediaNotification.notify(next)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -44,6 +70,8 @@ internal class TtsPlaybackService : Service() {
     override fun onDestroy() {
         removeSnapshotListener?.invoke()
         removeSnapshotListener = null
+        if (wakeLock?.isHeld == true) wakeLock?.release()
+        wakeLock = null
         mediaNotification.release()
         super.onDestroy()
     }
